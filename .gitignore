@@ -1,0 +1,4 @@
+multinex
+kaggle/build/
+__pycache__/
+*.pth
