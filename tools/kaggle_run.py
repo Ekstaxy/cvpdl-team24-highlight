@@ -88,7 +88,11 @@ def main():
     ap.add_argument("--accelerator", default="NvidiaTeslaT4")
     ap.add_argument("--poll", type=int, default=120)
     ap.add_argument("--attach", action="store_true", help="do not push; wait for the running kernel and download")
+    ap.add_argument("--token-file", default=os.path.expanduser("~/.kaggle/access_token_ajchen2005"),
+                    help="Kaggle access token to use (falls back to the CLI default if missing)")
     args = ap.parse_args()
+    if args.token_file and os.path.exists(args.token_file):
+        os.environ["KAGGLE_API_TOKEN"] = open(args.token_file).read().strip()
 
     kid = f"{kaggle_user()}/cvpdl-a-highlight-{args.mode}"
     stamp = time.strftime("%Y%m%d_%H%M")
