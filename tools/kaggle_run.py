@@ -62,7 +62,7 @@ def kaggle_user():
 def git_push(msg):
     sh(["git", "add", "-A"])
     if sh(["git", "diff", "--cached", "--quiet"], check=False).returncode:
-        sh(["git", "commit", "-q", "-m", msg])
+        sh(["git", "commit", "-q", "-m", msg + "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"])
     sh(["git", "push", "-q", "origin", "HEAD"])
     return sh(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
 
