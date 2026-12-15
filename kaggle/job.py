@@ -80,38 +80,30 @@ def gpus():
     return max(1, out.count("GPU "))
 
 
-def train_all(runs, iters, save_every, n_gpu):
-    t0 = time.time()
-    procs = []
-    for i, (arm, seed) in enumerate(runs):
-        d = os.path.join(OUT, "runs", f"{arm}_s{seed}")
-        os.makedirs(d, exist_ok=True)
-        cmd = [PY, "scripts/train_highlight.py", "--arm", arm, "--seed", str(seed), "--iters", str(iters),
+def train_cmd(arm, seed, iters, save_every):
+    d = os.path.join(OUT, "runs", f"{arm}_s{seed}")
+    os.makedirs(d, exist_ok=True)
+    return d, [PY, "scripts/train_highlight.py", "--arm", arm, "--seed", str(seed), "--iters", str(iters),
                "--save_every", str(save_every), "--log_every", str(min(100, save_every)), "--out", d, "--device", DEV]
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(i % n_gpu))
-        procs.append((arm, seed, subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=open(os.path.join(d, "stdout.log"), "w"),
-                                                  stderr=subprocess.STDOUT)))
-    status(f"training {len(procs)} runs x {iters} iters on {n_gpu} GPU(s)")
-    last = time.time()
-    while any(p.poll() is None for *_, p in procs):
-        time.sleep(30)
-        if time.time() - last > 600:
-            last = time.time()
-            prog = []
-            for arm, seed, _ in procs:
-                lg = os.path.join(OUT, "runs", f"{arm}_s{seed}", "train_log.jsonl")
-                ln = open(lg).read().strip().splitlines() if os.path.exists(lg) else []
-                prog.append(f"{arm}_s{seed}:{json.loads(ln[-1])['iter'] if ln else 0}")
-            status("progress " + " ".join(prog))
-    bad = [(a, s) for a, s, p in procs if p.returncode]
-    if bad:
-        raise RuntimeError(f"training failed: {bad}; see out/runs/*/stdout.log")
-    T["train_sec"] = round(time.time() - t0, 1)
-    status(f"training done in {T['train_sec']:.0f}s")
+
+
+def gpu_env(gpu):
+    return str(gpu) if DEV != "cpu" else ""      # a CPU dry run must not touch this machine's GPU
+
+
+def run_train(arm, seed, iters, save_every, gpu):
+    d, cmd = train_cmd(arm, seed, iters, save_every)
+    t0 = time.time()
+    with open(os.path.join(d, "stdout.log"), "w") as f:
+        p = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, CUDA_VISIBLE_DEVICES=gpu_env(gpu)),
+                           stdout=f, stderr=subprocess.STDOUT)
+    if p.returncode:
+        raise RuntimeError(f"training {arm}_s{seed} failed; see {d}/stdout.log")
+    return round(time.time() - t0, 1)
 
 
 def eval_one(tag, weights, gpu, exd, exdark_limit, do_probe):
-    env = {"CUDA_VISIBLE_DEVICES": str(gpu)}
+    env = {"CUDA_VISIBLE_DEVICES": gpu_env(gpu)}
     lg = os.path.join(OUT, "eval", "logs")
     os.makedirs(lg, exist_ok=True)
     t0 = time.time()
@@ -124,28 +116,96 @@ def eval_one(tag, weights, gpu, exd, exdark_limit, do_probe):
         cmd += ["--limit", str(exdark_limit)]
     sh(cmd, os.path.join(lg, f"exdark_{tag}.log"), env)
     t2 = time.time()
-    if do_probe:
+    if do_probe and not os.environ.get("JOB_NO_PROBE"):
         sh([PY, "scripts/probe_highlight.py", "--weights", weights, "--tag", tag, "--out", os.path.join(OUT, "eval/probe"),
             "--threads", "2", "--device", DEV], os.path.join(lg, f"probe_{tag}.log"), env)
-    return tag, round(t1 - t0, 1), round(t2 - t1, 1), round(time.time() - t2, 1)
+    return round(t1 - t0, 1), round(t2 - t1, 1), round(time.time() - t2, 1)
 
 
-def evaluate(runs, ckpt_iters, final_iter, exd, exdark_limit, n_gpu):
-    jobs = [("official", OFFICIAL, True)]
+def run_all(runs, iters, save_every, ckpt_iters, exd, exdark_limit, n_gpu, deadline_sec):
+    """One GPU scheduler for training and evaluation.
+
+    A training run takes a whole GPU (two on one T4 run out of memory); an evaluation takes half of one,
+    so a GPU that finished training starts evaluating while the other GPU still trains.
+    Evaluations start in order of importance: official, then each arm's final checkpoint, then the
+    earlier checkpoints newest first. None starts after deadline_sec, so the kernel ends inside
+    Kaggle's 12 h limit with whatever finished.
+    """
+    t_start = time.time()
+    tasks = []
     for arm, seed in runs:
-        d = os.path.join(OUT, "runs", f"{arm}_s{seed}")
-        for it in ckpt_iters:
-            w = os.path.join(d, "final.pth" if it == final_iter else f"iter_{it}.pth")
-            jobs.append((f"{arm}_s{seed}_it{it}", w, it == final_iter))
-    status(f"evaluating {len(jobs)} checkpoints")
-    t0, times = time.time(), []
-    with cf.ThreadPoolExecutor(max_workers=2 * n_gpu) as ex:
-        futs = [ex.submit(eval_one, tag, w, i % n_gpu, exd, exdark_limit, probe) for i, (tag, w, probe) in enumerate(jobs)]
-        for f in cf.as_completed(futs):
-            times.append(f.result())
-            status(f"eval {times[-1][0]} lol {times[-1][1]}s exdark {times[-1][2]}s probe {times[-1][3]}s")
-    T["eval_sec"] = round(time.time() - t0, 1)
-    T["eval_per_ckpt"] = times
+        tasks.append({"kind": "train", "name": f"{arm}_s{seed}", "slots": 2, "dep": None,
+                      "fn": (run_train, (arm, seed, iters, save_every))})
+    tasks.append({"kind": "eval", "name": "official", "slots": 1, "dep": None, "w": OFFICIAL, "probe": True})
+    for it in sorted(ckpt_iters, reverse=True):
+        for arm, seed in runs:
+            d = os.path.join(OUT, "runs", f"{arm}_s{seed}")
+            w = os.path.join(d, "final.pth" if it == iters else f"iter_{it}.pth")
+            tasks.append({"kind": "eval", "name": f"{arm}_s{seed}_it{it}", "slots": 1, "dep": f"{arm}_s{seed}",
+                          "w": w, "probe": it == iters})
+    free = {g: 2 for g in range(n_gpu)}
+    state = {t["name"]: "pending" for t in tasks}
+    running = {}          # future -> (task, gpu)
+    T["train_sec"], T["eval_per_ckpt"], T["skipped"] = {}, [], []
+    last = time.time()
+    with cf.ThreadPoolExecutor(max_workers=4 * n_gpu) as ex:
+        while True:
+            for t in tasks:
+                if state[t["name"]] != "pending":
+                    continue
+                dep = state.get(t["dep"]) if t["dep"] else "done"
+                if dep in ("failed", "skipped") or (t["kind"] == "eval" and time.time() - t_start > deadline_sec):
+                    state[t["name"]] = "skipped"
+                    T["skipped"].append(t["name"])
+                    continue
+                if dep != "done":
+                    continue
+                g = max(free, key=free.get)
+                if free[g] < t["slots"]:
+                    if t["kind"] == "train":
+                        break     # keep training runs in order: wait for a whole GPU
+                    continue
+                free[g] -= t["slots"]
+                state[t["name"]] = "running"
+                if t["kind"] == "train":
+                    fn, a = t["fn"]
+                    fut = ex.submit(fn, *a, g)
+                else:
+                    fut = ex.submit(eval_one, t["name"], t["w"], g, exd, exdark_limit, t["probe"])
+                running[fut] = (t, g)
+                status(f"start {t['kind']} {t['name']} on GPU {g}")
+            if not running:
+                break
+            done, _ = cf.wait(list(running), timeout=30, return_when=cf.FIRST_COMPLETED)
+            for fut in done:
+                t, g = running.pop(fut)
+                free[g] += t["slots"]
+                try:
+                    r = fut.result()
+                    state[t["name"]] = "done"
+                    if t["kind"] == "train":
+                        T["train_sec"][t["name"]] = r
+                        status(f"trained {t['name']} in {r:.0f}s")
+                    else:
+                        T["eval_per_ckpt"].append((t["name"], *r))
+                        status(f"eval {t['name']} lol {r[0]}s exdark {r[1]}s probe {r[2]}s")
+                except Exception as e:
+                    state[t["name"]] = "failed"
+                    status(f"FAILED {t['kind']} {t['name']}: {str(e)[-1500:]}")
+            if time.time() - last > 600:
+                last = time.time()
+                prog = []
+                for arm, seed in runs:
+                    if state[f"{arm}_s{seed}"] == "running":
+                        lg = os.path.join(OUT, "runs", f"{arm}_s{seed}", "train_log.jsonl")
+                        ln = open(lg).read().strip().splitlines() if os.path.exists(lg) else []
+                        prog.append(f"{arm}_s{seed}:{json.loads(ln[-1])['iter'] if ln else 0}/{iters}")
+                n_done = sum(v == "done" for k, v in state.items())
+                status(f"progress {' '.join(prog)} | tasks done {n_done}/{len(tasks)} | {(time.time() - t_start) / 3600:.1f} h")
+    T["run_sec"] = round(time.time() - t_start, 1)
+    T["state"] = state
+    status(f"all tasks finished in {T['run_sec']:.0f}s; skipped {T['skipped']}")
+    return state
 
 
 def load_rows(tag):
@@ -164,6 +224,11 @@ def ratio_boot(ra, rb, num, den, n=2000, seed=0):
     return {"diff": float(point), "ci95": [float(np.percentile(diff, 2.5)), float(np.percentile(diff, 97.5))]}
 
 
+def have(tag):
+    return (os.path.exists(os.path.join(OUT, "eval/lol", f"{tag}_summary.json"))
+            and os.path.exists(os.path.join(OUT, "eval/exdark", f"{tag}.json")))
+
+
 def summarise(runs, ckpt_iters, final_iter):
     def lol(tag):
         return json.load(open(os.path.join(OUT, "eval/lol", f"{tag}_summary.json")))
@@ -174,10 +239,13 @@ def summarise(runs, ckpt_iters, final_iter):
     keys_lol = ["psnr", "ssim", "lpips"]
     keys_ex = ["bright_newly_clipped_0.98", "bright_newly_clipped_0.95", "bright_newly_clipped_0.90", "clipped_out_0.98",
                "bright_gain", "bright_contrast_kept_median", "dark_y_out", "y_out_mean_img"]
-    res = {"official": {**{k: lol("official")[k] for k in keys_lol}, **{k: exd("official")[k] for k in keys_ex}}}
-    arms = sorted({a for a, _ in runs}, key=["control", "aug", "hl"].index)
+    res = {}
+    if have("official"):
+        res["official"] = {**{k: lol("official")[k] for k in keys_lol}, **{k: exd("official")[k] for k in keys_ex}}
+    arms = [a for a in sorted({a for a, _ in runs}, key=["control", "aug", "hl"].index)
+            if any(have(f"{a}_s{s}_it{it}") for b, s in runs if b == a for it in ckpt_iters)]
     for arm in arms:
-        tags = [f"{arm}_s{s}_it{it}" for a, s in runs if a == arm for it in ckpt_iters]
+        tags = [t for t in (f"{arm}_s{s}_it{it}" for a, s in runs if a == arm for it in ckpt_iters) if have(t)]
         vals = {k: [lol(t)[k] for t in tags] for k in keys_lol}
         vals.update({k: [exd(t)[k] for t in tags] for k in keys_ex})
         res[arm] = {k: {"mean": float(np.mean(v)), "min": float(np.min(v)), "max": float(np.max(v)), "n": len(v)}
@@ -192,8 +260,9 @@ def summarise(runs, ckpt_iters, final_iter):
     # paired bootstrap on the final checkpoints (first seed of each arm), ExDark images as the unit
     boot = {}
     seed0 = {a: min(s for b, s in runs if b == a) for a in arms}
-    rows = {a: load_rows(f"{a}_s{seed0[a]}_it{final_iter}") for a in arms}
-    rows["official"] = load_rows("official")
+    rows = {a: load_rows(f"{a}_s{seed0[a]}_it{final_iter}") for a in arms if have(f"{a}_s{seed0[a]}_it{final_iter}")}
+    if have("official"):
+        rows["official"] = load_rows("official")
     for a, b in [("control", "hl"), ("aug", "hl"), ("control", "aug"), ("official", "control")]:
         if a in rows and b in rows:
             boot[f"{b}-{a}"] = {"bright_newly_clipped_0.98": ratio_boot(rows[a], rows[b], "newly_0.98", "bright"),
@@ -210,9 +279,10 @@ def summarise(runs, ckpt_iters, final_iter):
     pct = {"bright_newly_clipped_0.98", "bright_newly_clipped_0.95", "bright_newly_clipped_0.90", "clipped_out_0.98"}
     cols = keys_lol + keys_ex
     lines = ["# Member A highlight experiment (Kaggle)", "",
-             f"checkpoints per arm: iters {ckpt_iters} x seeds; cells = mean [min, max] over them", "",
+             f"checkpoints per arm: iters {ckpt_iters} x seeds; cells = mean [min, max] over them "
+             f"(n = how many finished); skipped: {T.get('skipped') or 'none'}", "",
              "| arm | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
-    for name in ["official"] + arms:
+    for name in [n for n in ["official"] + arms if n in res]:
         lines.append(f"| {name} | " + " | ".join(cell(res[name][k], k, k in pct) for k in cols) + " |")
     lines += ["", "## Paired bootstrap, final checkpoints, ExDark test (2,000 resamples)", ""]
     for k, v in boot.items():
@@ -239,9 +309,9 @@ def main():
         ckpt_iters, limit = [iters - save_every, iters], int(os.environ.get("JOB_EXDARK_LIMIT", 300))
     else:
         iters = args.iters or 10000
-        save_every = 1000
-        ckpt_iters = [iters - 4000, iters - 3000, iters - 2000, iters - 1000, iters]
-        limit = 0
+        save_every = max(1, iters // 10)
+        ckpt_iters = [iters - k * save_every for k in (4, 3, 2, 1, 0)]
+        limit = int(os.environ.get("JOB_EXDARK_LIMIT", 0))
     T.update(mode=args.mode, iters=iters, arms=args.arms, seeds=args.seeds, exdark_limit=limit)
     exd = setup_data()
     n_gpu = gpus()
@@ -252,8 +322,8 @@ def main():
     except FileNotFoundError:
         T["gpu_name"] = "none"
     runs = [(a, s) for s in args.seeds for a in args.arms]
-    train_all(runs, iters, save_every, n_gpu)
-    evaluate(runs, ckpt_iters, iters, exd, limit, n_gpu)
+    run_all(runs, iters, save_every, ckpt_iters, exd, limit, n_gpu,
+            deadline_sec=float(os.environ.get("JOB_DEADLINE_H", 10.5)) * 3600)
     T["total_sec"] = round(time.time() - t0, 1)
     summarise(runs, ckpt_iters, iters)
     json.dump(T, open(os.path.join(OUT, "timings.json"), "w"), indent=2)
