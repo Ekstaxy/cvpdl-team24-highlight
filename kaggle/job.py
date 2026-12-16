@@ -237,8 +237,9 @@ def summarise(runs, ckpt_iters, final_iter):
         return json.load(open(os.path.join(OUT, "eval/exdark", f"{tag}.json")))
 
     keys_lol = ["psnr", "ssim", "lpips"]
-    keys_ex = ["bright_newly_clipped_0.98", "bright_newly_clipped_0.95", "bright_newly_clipped_0.90", "clipped_out_0.98",
-               "bright_gain", "bright_contrast_kept_median", "dark_y_out", "y_out_mean_img"]
+    keys_ex = ["highlight_newly_clipped_0.98", "bright_newly_clipped_0.98", "bright_newly_clipped_0.90", "clipped_out_0.98",
+               "bright_gain", "bright_contrast_kept_median", "dark_y_out", "y_out_mean_img", "y_out_p01_mean",
+               "y_out_std_mean"]
     res = {}
     if have("official"):
         res["official"] = {**{k: lol("official")[k] for k in keys_lol}, **{k: exd("official")[k] for k in keys_ex}}
@@ -265,7 +266,8 @@ def summarise(runs, ckpt_iters, final_iter):
         rows["official"] = load_rows("official")
     for a, b in [("control", "hl"), ("aug", "hl"), ("control", "aug"), ("official", "control")]:
         if a in rows and b in rows:
-            boot[f"{b}-{a}"] = {"bright_newly_clipped_0.98": ratio_boot(rows[a], rows[b], "newly_0.98", "bright"),
+            boot[f"{b}-{a}"] = {"highlight_newly_clipped_0.98": ratio_boot(rows[a], rows[b], "hi_newly_0.98", "hi"),
+                                "bright_newly_clipped_0.98": ratio_boot(rows[a], rows[b], "newly_0.98", "bright"),
                                 "dark_y_out": ratio_boot(rows[a], rows[b], "dark_yout", "dark")}
     res["bootstrap_final"] = boot
     json.dump({"results": res, "timings": T}, open(os.path.join(OUT, "summary.json"), "w"), indent=2)
@@ -276,7 +278,8 @@ def summarise(runs, ckpt_iters, final_iter):
             return f"{f(v['mean'])} [{f(v['min'])}, {f(v['max'])}]"
         return f(v)
 
-    pct = {"bright_newly_clipped_0.98", "bright_newly_clipped_0.95", "bright_newly_clipped_0.90", "clipped_out_0.98"}
+    pct = {"highlight_newly_clipped_0.98", "bright_newly_clipped_0.98", "bright_newly_clipped_0.95",
+           "bright_newly_clipped_0.90", "clipped_out_0.98"}
     cols = keys_lol + keys_ex
     lines = ["# Member A highlight experiment (Kaggle)", "",
              f"checkpoints per arm: iters {ckpt_iters} x seeds; cells = mean [min, max] over them "
@@ -284,6 +287,13 @@ def summarise(runs, ckpt_iters, final_iter):
              "| arm | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 1)]
     for name in [n for n in ["official"] + arms if n in res]:
         lines.append(f"| {name} | " + " | ".join(cell(res[name][k], k, k in pct) for k in cols) + " |")
+    if "control" in res:
+        c = res["control"]["psnr"]["mean"]
+        lines += ["", "## LOL guard: mean PSNR vs control (fail if below -0.30 dB)", ""]
+        for name in [n for n in ["official"] + arms if n in res and n != "control"]:
+            v = res[name]["psnr"]
+            d = (v["mean"] if isinstance(v, dict) else v) - c
+            lines.append(f"- {name}: {d:+.2f} dB {'FAIL' if d < -0.30 and name != 'official' else ''}".rstrip())
     lines += ["", "## Paired bootstrap, final checkpoints, ExDark test (2,000 resamples)", ""]
     for k, v in boot.items():
         for m, r in v.items():
@@ -310,7 +320,7 @@ def main():
     else:
         iters = args.iters or 10000
         save_every = max(1, iters // 10)
-        ckpt_iters = [iters - k * save_every for k in (4, 3, 2, 1, 0)]
+        ckpt_iters = [iters - k * save_every for k in (2, 1, 0)]   # v1: 5 checkpoints barely differed
         limit = int(os.environ.get("JOB_EXDARK_LIMIT", 0))
     T.update(mode=args.mode, iters=iters, arms=args.arms, seeds=args.seeds, exdark_limit=limit)
     exd = setup_data()

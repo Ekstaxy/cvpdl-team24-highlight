@@ -90,36 +90,73 @@ def blob_mask(h, w, g, device):
     return (field > field.flatten().quantile(0.45)).float().to(device)
 
 
-def paste_lit(x, y, g, p, area, gain, feather):
-    """Paste a soft-edged lit blob (gt * m) into the dark input; the target there is that same content.
-    Applied after mixup, so 'target = input' holds exactly inside the blob."""
+def _blob_geometry(h, w, area, g):
+    a = math.exp(math.log(area[0]) + torch.rand(1, generator=g).item() * (math.log(area[1]) - math.log(area[0])))
+    a = a / 0.55                                               # blob fills ~55% of its box
+    ar = math.exp((torch.rand(1, generator=g).item() * 2 - 1) * math.log(2.0))
+    ph = max(8, min(h, int(round(math.sqrt(a * h * w / ar)))))
+    pw = max(8, min(w, int(round(math.sqrt(a * h * w * ar)))))
+    y0 = int(torch.randint(0, h - ph + 1, (1,), generator=g))
+    x0 = int(torch.randint(0, w - pw + 1, (1,), generator=g))
+    return y0, x0, ph, pw
+
+
+def paste_lit(x, y, g, p, area, gain, feather, mode="v2", peak=(0.85, 1.0), gamma=(0.6, 1.0), max_scale=8.0):
+    """Paste a soft-edged lit blob into the dark input. Applied after mixup.
+
+    v1 (first Kaggle run): blob = clamp(gt * m), m ~ U(gain); target inside = the same content (identity).
+       Many blobs were mid-tones, which taught the net not to brighten anything moderately bright.
+    v2: blob = gt rescaled so its 95th-percentile maxRGB is ~U(peak), i.e. a near-saturated light source;
+       target inside = s ** gamma, gamma ~ U(gamma): brighter, 0 -> 0 and 1 -> 1, monotone, never newly
+       clipped, black level kept (an affine lift towards 1 would teach the grey look v1 showed).
+       A blob whose content cannot reach 0.7 within max_scale is skipped.
+    Returns (input, target, mask)."""
     b, _, h, w = x.shape
     mask = torch.zeros(b, 1, h, w, device=x.device)
-    gains = torch.ones(b, 1, 1, 1, device=x.device)
+    lit_in = y.clone()
+    lit_tgt = y.clone()
     for i in range(b):
         if torch.rand(1, generator=g).item() >= p:
             continue
-        a = math.exp(math.log(area[0]) + torch.rand(1, generator=g).item() * (math.log(area[1]) - math.log(area[0])))
-        a = a / 0.55                                               # blob fills ~55% of its box
-        ar = math.exp((torch.rand(1, generator=g).item() * 2 - 1) * math.log(2.0))
-        ph = max(8, min(h, int(round(math.sqrt(a * h * w / ar)))))
-        pw = max(8, min(w, int(round(math.sqrt(a * h * w * ar)))))
-        y0 = int(torch.randint(0, h - ph + 1, (1,), generator=g))
-        x0 = int(torch.randint(0, w - pw + 1, (1,), generator=g))
-        mask[i, :, y0:y0 + ph, x0:x0 + pw] = blob_mask(ph, pw, g, x.device)
-        gains[i] = gain[0] + torch.rand(1, generator=g).item() * (gain[1] - gain[0])
+        y0, x0, ph, pw = _blob_geometry(h, w, area, g)
+        m = torch.zeros(1, h, w, device=x.device)
+        m[:, y0:y0 + ph, x0:x0 + pw] = blob_mask(ph, pw, g, x.device)[0]
+        u1, u2 = torch.rand(1, generator=g).item(), torch.rand(1, generator=g).item()
+        if mode == "v1":
+            gi = gain[0] + u1 * (gain[1] - gain[0])
+            lit_in[i] = lit_tgt[i] = torch.clamp(y[i] * gi, 0, 1)
+        else:
+            mx = y[i].amax(0)[m[0] > 0.5]
+            q = torch.quantile(mx, 0.95).item() if mx.numel() else 0.0
+            pk = peak[0] + u1 * (peak[1] - peak[0])
+            sc = min(pk / max(q, 1e-6), max_scale)
+            if q * sc < 0.7:
+                continue
+            src = torch.clamp(y[i] * sc, 0, 1)
+            gm = gamma[0] + u2 * (gamma[1] - gamma[0])
+            lit_in[i] = src
+            lit_tgt[i] = src.clamp_min(1e-6) ** gm
+        mask[i] = m
     if feather > 0:
-        k = 2 * feather + 1
-        mask = F.avg_pool2d(F.pad(mask, (feather,) * 4, mode="replicate"), k, stride=1)
-    lit = torch.clamp(y * gains, 0, 1)
-    return (1 - mask) * x + mask * lit, (1 - mask) * y + mask * lit, mask
+        kk = 2 * feather + 1
+        mask = F.avg_pool2d(F.pad(mask, (feather,) * 4, mode="replicate"), kk, stride=1)
+    return (1 - mask) * x + mask * lit_in, (1 - mask) * y + mask * lit_tgt, mask
 
 
-def highlight_term(out, tgt, r, clip_thr, beta):
-    """L1 to the lit content on the pasted region r, plus a clipping hinge on the whole image:
-    maxRGB(out) may not exceed max(maxRGB(tgt), clip_thr)."""
+def highlight_term(out, tgt, r, clip_thr, beta, mode="v2", bright_tgt=0.7, margin=0.02):
+    """L1 to the target on the pasted region r, plus an overshoot hinge.
+
+    v1: hinge = mean over the image of relu(maxRGB(out) - max(maxRGB(tgt), clip_thr)). It stayed ~0 in the
+        first run (outputs rarely pass 0.95 where the target is lower), so it did nothing.
+    v2: hinge = mean, over pixels whose target maxRGB >= bright_tgt, of relu(maxRGB(out) - maxRGB(tgt) - margin):
+        bright regions may not overshoot their target."""
     l1 = (r * (out - tgt).abs()).sum() / (3 * r.sum() + 1e-6)
-    over = F.relu(out.amax(1, keepdim=True) - torch.clamp(tgt.amax(1, keepdim=True), min=clip_thr)).mean()
+    mo, mt = out.amax(1, keepdim=True), tgt.amax(1, keepdim=True)
+    if mode == "v1":
+        over = F.relu(mo - torch.clamp(mt, min=clip_thr)).mean()
+    else:
+        sel = (mt >= bright_tgt).float()
+        over = (sel * F.relu(mo - mt - margin)).sum() / (sel.sum() + 1e-6)
     return l1 + beta * over, l1.detach(), over.detach()
 
 
@@ -140,17 +177,21 @@ def main():
     ap.add_argument("--iters", type=int, default=10000)
     ap.add_argument("--bs", type=int, default=8)
     ap.add_argument("--crop", type=int, default=256)
-    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--lr", type=float, default=1e-5, help="v1 run used 5e-5 and control lost 1.6 dB")
     ap.add_argument("--lr_min", type=float, default=1e-6)
     ap.add_argument("--grad_clip", type=float, default=0.01, help="official value")
     ap.add_argument("--mixup_beta", type=float, default=1.2)
     ap.add_argument("--no_mixup", action="store_true")
     ap.add_argument("--seed", type=int, default=100)
-    ap.add_argument("--paste_p", type=float, default=0.5)
+    ap.add_argument("--paste_mode", choices=["v1", "v2"], default="v2")
+    ap.add_argument("--paste_p", type=float, default=0.25, help="v1 run used 0.5")
     ap.add_argument("--paste_area", type=float, nargs=2, default=[0.01, 0.16])
-    ap.add_argument("--paste_gain", type=float, nargs=2, default=[0.6, 1.3])
+    ap.add_argument("--paste_gain", type=float, nargs=2, default=[0.6, 1.3], help="v1 only")
+    ap.add_argument("--paste_peak", type=float, nargs=2, default=[0.85, 1.0], help="v2: blob p95 maxRGB in the input")
+    ap.add_argument("--paste_gamma", type=float, nargs=2, default=[0.6, 1.0], help="v2: target = s ** gamma")
     ap.add_argument("--feather", type=int, default=4)
-    ap.add_argument("--lam", type=float, default=1.0)
+    ap.add_argument("--hinge", choices=["v1", "v2"], default="v2")
+    ap.add_argument("--lam", type=float, default=0.2, help="v1 run used 1.0 and hl darkened everything")
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--clip_thr", type=float, default=0.95)
     ap.add_argument("--log_every", type=int, default=100)
@@ -182,14 +223,15 @@ def main():
             x, y = mixup(x, y, g_data, args.mixup_beta)
         mask = torch.zeros_like(x[:, :1])
         if args.arm in ("aug", "hl"):
-            x, y, mask = paste_lit(x, y, g_paste, args.paste_p, args.paste_area, args.paste_gain, args.feather)
+            x, y, mask = paste_lit(x, y, g_paste, args.paste_p, args.paste_area, args.paste_gain, args.feather,
+                                   args.paste_mode, args.paste_peak, args.paste_gamma)
 
         out = model(x)
         loss_main = crit(out, y)  # same call order as the official optimize_parameters
         loss = loss_main
         parts = {"main": loss_main.detach()}
         if args.arm == "hl":
-            hl, l1, over = highlight_term(out, y, mask, args.clip_thr, args.beta)
+            hl, l1, over = highlight_term(out, y, mask, args.clip_thr, args.beta, args.hinge)
             loss = loss + args.lam * hl
             parts.update(hl=hl.detach(), hl_l1=l1, hl_over=over)
         optim.zero_grad(set_to_none=True)

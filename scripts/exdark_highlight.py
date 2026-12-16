@@ -37,6 +37,7 @@ from eval_lol import REPO, build_model  # noqa: E402
 ROOT = os.path.dirname(HERE)
 THRS = (0.90, 0.95, 0.98)
 BRIGHT, DARK = 0.30, 0.10
+HIGHLIGHT = 0.60          # stricter "real highlight" mask added after the v1 run (0.30 also counts white objects)
 W = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
@@ -63,6 +64,11 @@ def stats(a, b):
     r["bright_yout"] = float(yb[bright].sum())
     r["bright_std_in"] = float(ya[bright].std()) if r["bright"] > 1 else 0.0
     r["bright_std_out"] = float(yb[bright].std()) if r["bright"] > 1 else 0.0
+    hi = (ya >= HIGHLIGHT) & (ma < 0.98)          # real highlights only: lamps, windows, reflections
+    r["hi"] = int(hi.sum())
+    r["hi_newly_0.98"] = int((hi & (mb >= 0.98)).sum())
+    r["y_out_p01"] = float(np.quantile(yb, 0.01))   # black level: a lifted value means a grey, hazy look
+    r["y_out_std"] = float(yb.std())                # global contrast of the output
     r["dark_yin"] = float(ya[dark].sum())
     r["dark_yout"] = float(yb[dark].sum())
     return r
@@ -81,6 +87,10 @@ def pooled(rows):
     big = [r for r in rows if r["bright"] >= 0.01 * r["n"] and r["bright_std_in"] > 0]
     out["bright_contrast_kept_median"] = float(np.median([r["bright_std_out"] / r["bright_std_in"] for r in big])) if big else None
     out["bright_newly_clipped_0.98_median_img"] = float(np.median([r["newly_0.98"] / r["bright"] for r in big])) if big else None
+    out["highlight_share"] = s["hi"] / s["n"]
+    out["highlight_newly_clipped_0.98"] = s["hi_newly_0.98"] / max(s["hi"], 1)
+    out["y_out_p01_mean"] = s["y_out_p01"] / len(rows)
+    out["y_out_std_mean"] = s["y_out_std"] / len(rows)
     out["dark_y_in"] = s["dark_yin"] / max(s["dark"], 1)
     out["dark_y_out"] = s["dark_yout"] / max(s["dark"], 1)
     out["y_out_mean_img"] = s["y_out"] / len(rows)
